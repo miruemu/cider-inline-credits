@@ -1,0 +1,11 @@
+ce_prefix: inline-credits
+identifier: dev.miruemu.inline-credits
+pluginKitVersion: 4.0.0
+name: Inline Credits
+description: Displays Mixing, Mastering, Producer, Recording, Writer, and Arranger credits inline in track rows and in the bottom player bar.
+version: 1.0.0
+author: miruemu
+repo: https://github.com/miruemu/cider-inline-credits
+entry:
+  plugin.js:
+    type: main

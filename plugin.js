@@ -1,0 +1,1268 @@
+// Cider 4 Inline Credits Plugin
+// Displays Mixing, Mastering, Producer, Recording, Writer, and Arranger credits inline
+// in track rows (with zero title overlap) and a compact hoverable badge in the bottom player bar.
+
+const PLUGIN_ID = "dev.miruemu.inline-credits";
+const STORAGE_CFG_KEY = "cider-inline-credits:cfg:v2";
+const STORAGE_CACHE_KEY = "cider-inline-credits:cache:v2";
+const CACHE_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
+const CACHE_MAX_ENTRIES = 1500;
+const BATCH_SIZE = 15;
+const BATCH_DEBOUNCE_MS = 140;
+
+const IS_RU = (navigator.language || "").toLowerCase().startsWith("ru");
+const STR = IS_RU
+  ? {
+      title: "Inline Credits",
+      presets: "Пресеты",
+      presetEngineer: "Звукорежиссёр",
+      presetSongwriting: "Сонграйтинг",
+      presetMixOnly: "Только Mix",
+      showAll: "Показывать кредиты",
+      mixing: "Mixing Engineer",
+      mastering: "Mastering Engineer",
+      producer: "Producer",
+      recording: "Recording Engineer",
+      writer: "Composer / Writer",
+      arranger: "Arranger",
+      inRows: "В списке треков",
+      inPlayer: "Значок в нижней панели",
+      loading: "Загрузка credits…",
+      noData: "Нет данных о выбранных ролях",
+      menuEntry: "Inline Credits — Настройки",
+    }
+  : {
+      title: "Inline Credits",
+      presets: "Presets",
+      presetEngineer: "Sound Engineer",
+      presetSongwriting: "Songwriting",
+      presetMixOnly: "Mix Only",
+      showAll: "Show credits",
+      mixing: "Mixing Engineer",
+      mastering: "Mastering Engineer",
+      producer: "Producer",
+      recording: "Recording Engineer",
+      writer: "Composer / Writer",
+      arranger: "Arranger",
+      inRows: "Show in track rows",
+      inPlayer: "Show badge in player bar",
+      loading: "Loading credits…",
+      noData: "No credits available for selected roles",
+      menuEntry: "Inline Credits — Settings",
+    };
+
+const ROLE_DEFS = [
+  { cfgKey: "showMixing", field: "mixing", tag: "Mix", cls: "ctc-tag--mix", label: STR.mixing },
+  { cfgKey: "showMastering", field: "mastering", tag: "Master", cls: "ctc-tag--master", label: STR.mastering },
+  { cfgKey: "showProducer", field: "producer", tag: "Prod", cls: "ctc-tag--prod", label: STR.producer },
+  { cfgKey: "showRecording", field: "recording", tag: "Rec", cls: "ctc-tag--rec", label: STR.recording },
+  { cfgKey: "showWriter", field: "writer", tag: "Writer", cls: "ctc-tag--writer", label: STR.writer },
+  { cfgKey: "showArranger", field: "arranger", tag: "Arr", cls: "ctc-tag--arr", label: STR.arranger },
+];
+
+const PRESETS = [
+  {
+    id: "engineer",
+    label: STR.presetEngineer,
+    roles: {
+      showMixing: true,
+      showMastering: true,
+      showProducer: true,
+      showRecording: false,
+      showWriter: false,
+      showArranger: false,
+    },
+  },
+  {
+    id: "songwriting",
+    label: STR.presetSongwriting,
+    roles: {
+      showMixing: false,
+      showMastering: false,
+      showProducer: true,
+      showRecording: false,
+      showWriter: true,
+      showArranger: true,
+    },
+  },
+  {
+    id: "mixOnly",
+    label: STR.presetMixOnly,
+    roles: {
+      showMixing: true,
+      showMastering: false,
+      showProducer: false,
+      showRecording: false,
+      showWriter: false,
+      showArranger: false,
+    },
+  },
+];
+
+const DEFAULT_CFG = {
+  enabled: true,
+  showMixing: true,
+  showMastering: true,
+  showProducer: true,
+  showRecording: false,
+  showWriter: false,
+  showArranger: false,
+  showInRows: true,
+  showInPlayer: true,
+};
+
+function loadConfig() {
+  try {
+    const raw =
+      localStorage.getItem(STORAGE_CFG_KEY) ||
+      localStorage.getItem("cider-inline-credits:cfg:v1") ||
+      localStorage.getItem("cider-track-credits:cfg:v1");
+    if (!raw) return { ...DEFAULT_CFG };
+    return { ...DEFAULT_CFG, ...JSON.parse(raw) };
+  } catch {
+    return { ...DEFAULT_CFG };
+  }
+}
+
+function saveConfig(cfg) {
+  try {
+    localStorage.setItem(STORAGE_CFG_KEY, JSON.stringify(cfg));
+  } catch {}
+}
+
+function getActivePresetId(cfg) {
+  for (const p of PRESETS) {
+    const matches = Object.entries(p.roles).every(([k, v]) => Boolean(cfg[k]) === v);
+    if (matches) return p.id;
+  }
+  return null;
+}
+
+// Persistent LRU-ish cache: catalogSongId -> { mixing, mastering, producer, recording, writer, arranger, ts }
+const memoryCache = new Map();
+const libraryToCatalogMap = new Map();
+const inFlight = new Map();
+let cacheDirty = false;
+let cacheSaveTimer = null;
+
+function emptyCredits() {
+  return {
+    mixing: [],
+    mastering: [],
+    producer: [],
+    recording: [],
+    writer: [],
+    arranger: [],
+    ts: Date.now(),
+  };
+}
+
+function loadCache() {
+  try {
+    const raw = localStorage.getItem(STORAGE_CACHE_KEY);
+    if (!raw) return;
+    const obj = JSON.parse(raw);
+    const now = Date.now();
+    for (const [id, entry] of Object.entries(obj)) {
+      if (entry && typeof entry.ts === "number" && now - entry.ts < CACHE_TTL_MS) {
+        memoryCache.set(id, entry);
+      }
+    }
+  } catch {}
+}
+
+function scheduleCacheSave() {
+  cacheDirty = true;
+  if (cacheSaveTimer) return;
+  cacheSaveTimer = setTimeout(() => {
+    cacheSaveTimer = null;
+    if (!cacheDirty) return;
+    cacheDirty = false;
+    try {
+      const entries = [...memoryCache.entries()];
+      if (entries.length > CACHE_MAX_ENTRIES) {
+        entries.sort((a, b) => (b[1].ts || 0) - (a[1].ts || 0));
+        entries.length = CACHE_MAX_ENTRIES;
+      }
+      localStorage.setItem(STORAGE_CACHE_KEY, JSON.stringify(Object.fromEntries(entries)));
+    } catch {}
+  }, 1500);
+}
+
+// Parse Apple Music relationships.credits.data into 6 engineering & songwriting groups
+function parseCreditsFromSong(song) {
+  const categories = song?.relationships?.credits?.data || [];
+  const mixingPrimary = [];
+  const mixingFallback = [];
+  const masteringPrimary = [];
+  const masteringFallback = [];
+  const producerPrimary = [];
+  const producerFallback = [];
+  const recordingPrimary = [];
+  const recordingFallback = [];
+  const writerList = [];
+  const arrangerList = [];
+
+  const pushUnique = (arr, name) => {
+    if (name && !arr.includes(name)) arr.push(name);
+  };
+
+  for (const cat of categories) {
+    const artists = cat?.relationships?.["credit-artists"]?.data || [];
+    for (const artist of artists) {
+      const name = artist?.attributes?.name?.trim();
+      const roles = artist?.attributes?.roleNames || [];
+      if (!name || !Array.isArray(roles)) continue;
+
+      for (const rawRole of roles) {
+        const role = String(rawRole || "").trim();
+        if (!role) continue;
+
+        // Mixing
+        if (/\bmix(ing)?(\s+engineer)?\b|\bmixer\b/i.test(role)) {
+          if (!/\bassistant\b|\bimmersive\b|\batmos\b|\bspatial\b|\bmaster/i.test(role)) {
+            pushUnique(mixingPrimary, name);
+          } else if (!/\bmaster/i.test(role)) {
+            pushUnique(mixingFallback, name);
+          }
+        }
+
+        // Mastering
+        if (/\bmaster(ing)?(\s+engineer)?\b/i.test(role)) {
+          if (!/\bassistant\b/i.test(role)) {
+            pushUnique(masteringPrimary, name);
+          } else {
+            pushUnique(masteringFallback, name);
+          }
+        }
+
+        // Producer
+        if (/\bproducer\b/i.test(role)) {
+          if (
+            !/\bexecutive\b|\bassistant\b|\bassociate\b|\badditional\b|\bvocal\s+producer\b|\bco-executive\b/i.test(
+              role
+            )
+          ) {
+            pushUnique(producerPrimary, name);
+          } else {
+            pushUnique(producerFallback, name);
+          }
+        }
+
+        // Recording Engineer
+        if (/\brecording\s+engineer\b|\btracking\s+engineer\b|\bvocal\s+engineer\b/i.test(role)) {
+          if (!/\bassistant\b/i.test(role)) {
+            pushUnique(recordingPrimary, name);
+          } else {
+            pushUnique(recordingFallback, name);
+          }
+        } else if (/^engineer$/i.test(role)) {
+          pushUnique(recordingFallback, name);
+        }
+
+        // Composer / Songwriter / Lyricist
+        if (/\bcomposer\b|\bsongwriter\b|\blyricist\b|\bwriter\b/i.test(role)) {
+          pushUnique(writerList, name);
+        }
+
+        // Arranger
+        if (/\barranger\b|\bstring\s+arranger\b|\bvocal\s+arranger\b|\bhorn\s+arranger\b/i.test(role)) {
+          pushUnique(arrangerList, name);
+        }
+      }
+    }
+  }
+
+  return {
+    mixing: mixingPrimary.length ? mixingPrimary : mixingFallback,
+    mastering: masteringPrimary.length ? masteringPrimary : masteringFallback,
+    producer: producerPrimary.length ? producerPrimary : producerFallback,
+    recording: recordingPrimary.length ? recordingPrimary : recordingFallback,
+    writer: writerList,
+    arranger: arrangerList,
+    ts: Date.now(),
+  };
+}
+
+function getStorefront() {
+  try {
+    const store = window.__PLUGINSYS__?.Stores?.appleMusicStore;
+    if (store?.storefrontId) return store.storefrontId;
+    if (store?.storefront) return store.storefront;
+  } catch {}
+  try {
+    const mk = window.MusicKit?.getInstance?.();
+    if (mk?.storefrontId) return mk.storefrontId;
+  } catch {}
+  try {
+    const ref = window.CiderApp?.config?.getRef?.();
+    if (ref?.storefront) return ref.storefront;
+    if (ref?.general?.storefront) return ref.general.storefront;
+  } catch {}
+  return "us";
+}
+
+async function callV3(path, params) {
+  const fn = window.CiderApp?.v3 || window.__PLUGINSYS__?.v3;
+  if (typeof fn !== "function") throw new Error("CiderApp.v3 is unavailable");
+  return await fn(path, params);
+}
+
+// Batch queue for catalog song IDs
+const pendingBatchIds = new Set();
+let batchTimer = null;
+
+function requestCatalogCredits(catalogId) {
+  if (!catalogId) return Promise.resolve(null);
+  if (memoryCache.has(catalogId)) return Promise.resolve(memoryCache.get(catalogId));
+  if (inFlight.has(catalogId)) return inFlight.get(catalogId);
+
+  let resolveFn;
+  const promise = new Promise((resolve) => {
+    resolveFn = resolve;
+  });
+  promise._resolve = resolveFn;
+  inFlight.set(catalogId, promise);
+  pendingBatchIds.add(catalogId);
+
+  if (!batchTimer) {
+    batchTimer = setTimeout(flushBatchQueue, BATCH_DEBOUNCE_MS);
+  }
+  return promise;
+}
+
+async function flushBatchQueue() {
+  batchTimer = null;
+  const allIds = [...pendingBatchIds];
+  pendingBatchIds.clear();
+  if (!allIds.length) return;
+
+  const sf = getStorefront();
+  for (let i = 0; i < allIds.length; i += BATCH_SIZE) {
+    const chunk = allIds.slice(i, i + BATCH_SIZE);
+    await fetchChunk(sf, chunk);
+  }
+}
+
+async function fetchChunk(storefront, chunk) {
+  const resolveId = (id, value) => {
+    if (value) {
+      memoryCache.set(id, value);
+      scheduleCacheSave();
+    }
+    const p = inFlight.get(id);
+    if (p) {
+      inFlight.delete(id);
+      p._resolve?.(value);
+    }
+  };
+
+  try {
+    const res = await callV3(`/v1/catalog/${storefront}/songs`, {
+      ids: chunk.join(","),
+      include: "credits",
+      l: "en-GB",
+    });
+    const songs = res?.data?.data || res?.data || [];
+    const found = new Set();
+    if (Array.isArray(songs)) {
+      for (const song of songs) {
+        if (!song?.id) continue;
+        found.add(String(song.id));
+        resolveId(String(song.id), parseCreditsFromSong(song));
+      }
+    }
+    for (const id of chunk) {
+      if (!found.has(id)) {
+        resolveId(id, emptyCredits());
+      }
+    }
+  } catch {
+    for (const id of chunk) {
+      try {
+        const res = await callV3(`/v1/catalog/${storefront}/songs/${id}`, {
+          include: "credits",
+          l: "en-GB",
+        });
+        const song = res?.data?.data?.[0] || res?.data?.[0];
+        resolveId(id, song ? parseCreditsFromSong(song) : emptyCredits());
+      } catch {
+        resolveId(id, null);
+      }
+    }
+  }
+}
+
+async function resolveLibrarySongToCatalogId(libId) {
+  if (libraryToCatalogMap.has(libId)) return libraryToCatalogMap.get(libId);
+  try {
+    const res = await callV3(`/v1/me/library/songs/${libId}`, {
+      include: "catalog",
+      l: "en-GB",
+    });
+    const song = res?.data?.data?.[0] || res?.data?.[0];
+    const catId =
+      song?.relationships?.catalog?.data?.[0]?.id ||
+      song?.attributes?.playParams?.catalogId ||
+      null;
+    libraryToCatalogMap.set(libId, catId);
+    return catId;
+  } catch {
+    libraryToCatalogMap.set(libId, null);
+    return null;
+  }
+}
+
+async function getCreditsForItem(itemId, itemType) {
+  if (!itemId) return null;
+  const idStr = String(itemId);
+  if (itemType === "library-songs" || idStr.startsWith("i.")) {
+    const catId = await resolveLibrarySongToCatalogId(idStr);
+    if (!catId) return null;
+    return await requestCatalogCredits(String(catId));
+  }
+  return await requestCatalogCredits(idStr);
+}
+
+const SLIDERS_SVG = `<svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><line x1="3" y1="2.5" x2="3" y2="13.5"/><circle cx="3" cy="6" r="1.7" fill="currentColor"/><line x1="8" y1="2.5" x2="8" y2="13.5"/><circle cx="8" cy="10.5" r="1.7" fill="currentColor"/><line x1="13" y1="2.5" x2="13" y2="13.5"/><circle cx="13" cy="5" r="1.7" fill="currentColor"/></svg>`;
+
+function injectStyles() {
+  const existing = document.getElementById("ctc-styles");
+  if (existing) existing.remove();
+  const style = document.createElement("style");
+  style.id = "ctc-styles";
+  style.textContent = `
+    .ctc-title-host {
+      position: relative !important;
+      box-sizing: border-box !important;
+      min-width: 0 !important;
+    }
+    .ctc-row-credits {
+      position: absolute;
+      right: 8px;
+      top: 50%;
+      transform: translateY(-50%);
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      overflow: hidden;
+      white-space: nowrap;
+      font-size: 11.5px;
+      line-height: 1.25;
+      color: rgba(255, 255, 255, 0.58);
+      pointer-events: auto;
+      z-index: 2;
+      transition: color 0.15s ease, opacity 0.15s ease;
+    }
+    .ri-list-item:hover .ctc-row-credits,
+    .ctc-row-credits:hover {
+      color: rgba(255, 255, 255, 0.88);
+    }
+    .ctc-chip {
+      display: inline-flex;
+      align-items: baseline;
+      gap: 4px;
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .ctc-tag {
+      font-size: 9.5px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      padding: 1px 4px;
+      border-radius: 4px;
+      background: rgba(255, 255, 255, 0.08);
+      color: rgba(255, 255, 255, 0.68);
+      flex-shrink: 0;
+    }
+    .ctc-tag--mix {
+      background: rgba(120, 190, 255, 0.16);
+      color: rgba(164, 214, 255, 0.94);
+    }
+    .ctc-tag--master {
+      background: rgba(190, 145, 255, 0.16);
+      color: rgba(214, 184, 255, 0.94);
+    }
+    .ctc-tag--prod {
+      background: rgba(130, 225, 175, 0.15);
+      color: rgba(168, 238, 200, 0.92);
+    }
+    .ctc-tag--rec {
+      background: rgba(255, 196, 112, 0.16);
+      color: rgba(255, 214, 152, 0.94);
+    }
+    .ctc-tag--writer {
+      background: rgba(255, 140, 172, 0.16);
+      color: rgba(255, 178, 200, 0.94);
+    }
+    .ctc-tag--arr {
+      background: rgba(112, 224, 230, 0.16);
+      color: rgba(160, 238, 242, 0.94);
+    }
+    .ctc-name {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .ctc-compact-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 2px 7px;
+      border-radius: 5px;
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      background: rgba(255, 255, 255, 0.06);
+      color: rgba(255, 255, 255, 0.72);
+      font-size: 10.5px;
+      font-weight: 500;
+      cursor: default;
+      transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+    }
+    .ctc-compact-pill:hover {
+      background: rgba(255, 255, 255, 0.12);
+      border-color: rgba(255, 255, 255, 0.24);
+      color: #fff;
+    }
+
+    /* Compact "Credits" pill inside bottom player track card (aligned with top row icons) */
+    .ctc-lcd-badge {
+      position: absolute;
+      right: 96px;
+      top: 5px;
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      height: 19px;
+      padding: 0 7px;
+      border-radius: 5px;
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      background: rgba(24, 24, 28, 0.88);
+      backdrop-filter: blur(8px);
+      color: rgba(255, 255, 255, 0.82);
+      font-size: 10px;
+      font-weight: 500;
+      line-height: 1;
+      letter-spacing: 0.01em;
+      cursor: pointer;
+      user-select: none;
+      z-index: 6;
+      transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease, opacity 0.15s ease;
+    }
+    .ctc-lcd-badge:hover {
+      background: rgba(44, 44, 52, 0.94);
+      border-color: rgba(255, 255, 255, 0.28);
+      color: #ffffff;
+    }
+    .ctc-lcd-badge.is-off {
+      opacity: 0.45;
+    }
+    .ctc-lcd-badge.is-empty {
+      opacity: 0.5;
+    }
+
+    /* Rich hover card for both track rows and bottom player badge */
+    .ctc-hover-card {
+      position: fixed;
+      z-index: 10002;
+      max-width: 380px;
+      min-width: 210px;
+      padding: 10px 12px;
+      border-radius: 10px;
+      border: 1px solid rgba(255, 255, 255, 0.15);
+      background: rgba(20, 20, 24, 0.96);
+      backdrop-filter: blur(18px);
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.62);
+      color: #f2f2f6;
+      font-size: 12px;
+      line-height: 1.4;
+      pointer-events: none;
+      opacity: 0;
+      transform: translateY(4px);
+      transition: opacity 0.12s ease, transform 0.12s ease;
+    }
+    .ctc-hover-card.is-visible {
+      opacity: 1;
+      transform: translateY(0);
+    }
+    .ctc-hover-header {
+      font-size: 11px;
+      font-weight: 600;
+      color: rgba(255, 255, 255, 0.55);
+      margin-bottom: 6px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .ctc-hover-row {
+      display: flex;
+      align-items: baseline;
+      gap: 8px;
+      margin-top: 4px;
+    }
+    .ctc-hover-row:first-of-type {
+      margin-top: 0;
+    }
+    .ctc-hover-names {
+      color: rgba(255, 255, 255, 0.92);
+      word-break: break-word;
+    }
+    .ctc-hover-empty {
+      color: rgba(255, 255, 255, 0.5);
+      font-size: 11.5px;
+    }
+
+    /* Settings popover */
+    .ctc-popover {
+      position: fixed;
+      z-index: 10003;
+      min-width: 240px;
+      padding: 11px 13px;
+      border-radius: 11px;
+      border: 1px solid rgba(255, 255, 255, 0.15);
+      background: rgba(22, 22, 26, 0.96);
+      backdrop-filter: blur(18px);
+      box-shadow: 0 12px 34px rgba(0, 0, 0, 0.62);
+      color: #f0f0f4;
+      font-size: 12px;
+      display: none;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .ctc-popover.is-open {
+      display: flex;
+    }
+    .ctc-popover-title {
+      font-size: 11px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: rgba(255, 255, 255, 0.55);
+      margin-bottom: 1px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+    .ctc-popover-kbd {
+      font-size: 10px;
+      opacity: 0.65;
+      font-weight: 400;
+      text-transform: none;
+    }
+    .ctc-presets {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 5px;
+      margin: 2px 0;
+    }
+    .ctc-preset-btn {
+      padding: 3px 8px;
+      border-radius: 6px;
+      border: 1px solid rgba(255, 255, 255, 0.13);
+      background: rgba(255, 255, 255, 0.05);
+      color: rgba(255, 255, 255, 0.78);
+      font-size: 11px;
+      font-weight: 500;
+      cursor: pointer;
+      transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+    }
+    .ctc-preset-btn:hover {
+      background: rgba(255, 255, 255, 0.12);
+      color: #fff;
+    }
+    .ctc-preset-btn.is-active {
+      background: rgba(120, 190, 255, 0.2);
+      border-color: rgba(140, 204, 255, 0.55);
+      color: #d6ecff;
+    }
+    .ctc-check-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      cursor: pointer;
+      user-select: none;
+      padding: 2px 0;
+    }
+    .ctc-check-row input {
+      accent-color: #78beff;
+      cursor: pointer;
+    }
+    .ctc-divider {
+      height: 1px;
+      background: rgba(255, 255, 255, 0.09);
+      margin: 2px 0;
+    }
+    .ctc-hidden {
+      display: none !important;
+    }
+  `;
+  document.head.appendChild(style);
+}
+
+function buildRoleChips(credits, cfg) {
+  if (!credits) return [];
+  const chips = [];
+  for (const def of ROLE_DEFS) {
+    if (cfg[def.cfgKey] && credits[def.field]?.length) {
+      chips.push({ cls: def.cls, tag: def.tag, names: credits[def.field].join(", ") });
+    }
+  }
+  return chips;
+}
+
+function startPlugin() {
+  injectStyles();
+  loadCache();
+  const cfg = loadConfig();
+
+  // Shared hover card
+  const hoverCard = document.createElement("div");
+  hoverCard.className = "ctc-hover-card";
+  document.body.appendChild(hoverCard);
+
+  function showHoverCard(anchorEl, credits, headerText = "") {
+    if (popover.classList.contains("is-open")) return;
+    const chips = buildRoleChips(credits, cfg);
+    hoverCard.innerHTML = "";
+    if (headerText) {
+      const hdr = document.createElement("div");
+      hdr.className = "ctc-hover-header";
+      hdr.textContent = headerText;
+      hoverCard.appendChild(hdr);
+    }
+    if (!chips.length) {
+      const empty = document.createElement("div");
+      empty.className = "ctc-hover-empty";
+      empty.textContent = credits === null ? STR.loading : STR.noData;
+      hoverCard.appendChild(empty);
+    } else {
+      for (const c of chips) {
+        const row = document.createElement("div");
+        row.className = "ctc-hover-row";
+        const tag = document.createElement("span");
+        tag.className = `ctc-tag ${c.cls}`;
+        tag.textContent = c.tag;
+        const names = document.createElement("span");
+        names.className = "ctc-hover-names";
+        names.textContent = c.names;
+        row.append(tag, names);
+        hoverCard.appendChild(row);
+      }
+    }
+
+    hoverCard.style.left = "-9999px";
+    hoverCard.style.top = "-9999px";
+    hoverCard.classList.add("is-visible");
+
+    const ar = anchorEl.getBoundingClientRect();
+    const cr = hoverCard.getBoundingClientRect();
+    const left = Math.max(10, Math.min(window.innerWidth - cr.width - 10, ar.right - cr.width));
+    const preferAbove = ar.top > cr.height + 16;
+    const top = preferAbove ? ar.top - cr.height - 8 : ar.bottom + 8;
+
+    hoverCard.style.left = `${left}px`;
+    hoverCard.style.top = `${Math.max(10, top)}px`;
+  }
+
+  function hideHoverCard() {
+    hoverCard.classList.remove("is-visible");
+  }
+
+  // Track row management
+  const observedRows = new WeakSet();
+  const rowState = new Map();
+
+  const intersectionObserver = new IntersectionObserver(
+    (entries) => {
+      for (const entry of entries) {
+        if (!entry.isIntersecting) continue;
+        const row = entry.target;
+        intersectionObserver.unobserve(row);
+        populateRow(row);
+      }
+    },
+    { rootMargin: "200px 0px" }
+  );
+
+  function renderRowBadge(state) {
+    const { titleSection, badge, credits } = state;
+    if (!cfg.enabled || !cfg.showInRows) {
+      badge.classList.add("ctc-hidden");
+      badge.innerHTML = "";
+      titleSection.style.paddingRight = "";
+      return;
+    }
+
+    const chips = buildRoleChips(credits, cfg);
+    if (!chips.length) {
+      badge.classList.add("ctc-hidden");
+      badge.innerHTML = "";
+      titleSection.style.paddingRight = "";
+      return;
+    }
+
+    const sectionWidth = titleSection.clientWidth || 0;
+    const minTitleWidth = sectionWidth < 340 ? Math.max(130, Math.floor(sectionWidth * 0.56)) : 190;
+    const availForCredits = Math.max(0, sectionWidth - minTitleWidth - 16);
+
+    badge.classList.remove("ctc-hidden");
+    badge.innerHTML = "";
+
+    if (sectionWidth > 0 && availForCredits < 140) {
+      badge.style.maxWidth = `${Math.max(72, availForCredits)}px`;
+      const pill = document.createElement("span");
+      pill.className = "ctc-compact-pill";
+      pill.innerHTML = `${SLIDERS_SVG}<span>Credits</span>`;
+      badge.appendChild(pill);
+    } else {
+      badge.style.maxWidth =
+        availForCredits > 0 ? `${Math.min(availForCredits, Math.floor(sectionWidth * 0.62))}px` : "54%";
+      // Cap inline tags to avoid cramped overflow when 4-6 roles are enabled; full list stays on hover
+      const maxInline = availForCredits > 0 && availForCredits < 260 ? 1 : availForCredits > 0 && availForCredits < 420 ? 2 : 3;
+      const visibleChips = chips.slice(0, maxInline);
+      for (const c of visibleChips) {
+        const wrap = document.createElement("span");
+        wrap.className = "ctc-chip";
+        const tag = document.createElement("span");
+        tag.className = `ctc-tag ${c.cls}`;
+        tag.textContent = c.tag;
+        const name = document.createElement("span");
+        name.className = "ctc-name";
+        name.textContent = c.names;
+        wrap.append(tag, name);
+        badge.appendChild(wrap);
+      }
+      if (visibleChips.length < chips.length) {
+        const more = document.createElement("span");
+        more.className = "ctc-tag";
+        more.textContent = `+${chips.length - visibleChips.length}`;
+        badge.appendChild(more);
+      }
+    }
+
+    requestAnimationFrame(() => {
+      if (!badge.isConnected || badge.classList.contains("ctc-hidden")) {
+        titleSection.style.paddingRight = "";
+        return;
+      }
+      const w = badge.offsetWidth;
+      titleSection.style.paddingRight = w > 0 ? `${w + 18}px` : "";
+    });
+  }
+
+  function ensureRowBadge(row) {
+    const titleSection = row.querySelector(".title-section");
+    if (!titleSection) return null;
+    titleSection.classList.add("ctc-title-host");
+    let badge = titleSection.querySelector(":scope > .ctc-row-credits");
+    if (!badge) {
+      badge = document.createElement("div");
+      badge.className = "ctc-row-credits ctc-hidden";
+      badge.addEventListener("click", (e) => e.stopPropagation());
+      badge.addEventListener("mouseenter", () => {
+        const st = rowState.get(row);
+        if (st?.credits) showHoverCard(badge, st.credits);
+      });
+      badge.addEventListener("mouseleave", hideHoverCard);
+      titleSection.appendChild(badge);
+    }
+    return { titleSection, badge };
+  }
+
+  async function populateRow(row) {
+    const itemId = row.getAttribute("data-item-id");
+    const itemType = row.getAttribute("data-item-type") || "songs";
+    if (!itemId) return;
+    if (itemType !== "songs" && itemType !== "library-songs") return;
+
+    const parts = ensureRowBadge(row);
+    if (!parts) return;
+
+    const state = { itemId, itemType, titleSection: parts.titleSection, badge: parts.badge, credits: null };
+    rowState.set(row, state);
+
+    const credits = await getCreditsForItem(itemId, itemType);
+    if (!row.isConnected) {
+      rowState.delete(row);
+      return;
+    }
+    state.credits = credits;
+    renderRowBadge(state);
+  }
+
+  function scanRows() {
+    if (!cfg.enabled || !cfg.showInRows) return;
+    const rows = document.querySelectorAll(
+      '.ri-list-item[data-item-id][data-item-type="songs"], .ri-list-item[data-item-id][data-item-type="library-songs"]'
+    );
+    for (const row of rows) {
+      if (observedRows.has(row)) continue;
+      observedRows.add(row);
+      intersectionObserver.observe(row);
+    }
+    for (const row of rowState.keys()) {
+      if (!row.isConnected) rowState.delete(row);
+    }
+  }
+
+  // Bottom LCD player compact "Credits" badge
+  let currentNowPlayingId = null;
+  let currentNowPlayingTitle = "";
+  let currentNowPlayingCredits = null;
+  let lcdBadgeEl = null;
+
+  function findLcdContainer() {
+    const imgs = [...document.querySelectorAll("img")].filter((img) => {
+      const r = img.getBoundingClientRect();
+      return (
+        r.top > window.innerHeight - 105 &&
+        r.width >= 30 &&
+        r.width <= 68 &&
+        r.height >= 30 &&
+        r.height <= 68 &&
+        Math.abs(r.width - r.height) <= 6 &&
+        r.left > 120 &&
+        r.right < window.innerWidth - 120
+      );
+    });
+    for (const img of imgs) {
+      let cur = img.parentElement;
+      for (let i = 0; i < 6 && cur; i++) {
+        const r = cur.getBoundingClientRect();
+        if (
+          r.width >= 220 &&
+          r.width <= Math.min(760, window.innerWidth * 0.58) &&
+          r.height >= 38 &&
+          r.height <= 72
+        ) {
+          return cur;
+        }
+        cur = cur.parentElement;
+      }
+    }
+    return null;
+  }
+
+  function positionLcdBadge(lcd, badge) {
+    const lcdRect = lcd.getBoundingClientRect();
+    if (!lcdRect.width) return;
+    let minRightLeft = lcdRect.right - 46;
+    const rightHalfStart = lcdRect.left + lcdRect.width * 0.52;
+    const nodes = lcd.querySelectorAll(
+      "button, svg, [class*='badge'], [class*='quality'], [class*='codec'], [class*='trait'], [class*='action'], [class*='icon']"
+    );
+    for (const el of nodes) {
+      if (badge.contains(el) || el === badge) continue;
+      const r = el.getBoundingClientRect();
+      if (r.width === 0 || r.height === 0) continue;
+      if (r.left >= rightHalfStart && r.right <= lcdRect.right + 2 && r.width < 110) {
+        if (r.left < minRightLeft) minRightLeft = r.left;
+      }
+    }
+    const rightPx = Math.max(52, Math.min(185, Math.round(lcdRect.right - minRightLeft + 10)));
+    badge.style.right = `${rightPx}px`;
+  }
+
+  function updateLcdBadgeState() {
+    if (!lcdBadgeEl) return;
+    lcdBadgeEl.classList.toggle("ctc-hidden", !cfg.showInPlayer);
+    lcdBadgeEl.classList.toggle("is-off", !cfg.enabled);
+    const hasAny = buildRoleChips(currentNowPlayingCredits, cfg).length > 0;
+    lcdBadgeEl.classList.toggle("is-empty", currentNowPlayingCredits !== null && !hasAny);
+    if (lcdBadgeEl.parentElement) {
+      positionLcdBadge(lcdBadgeEl.parentElement, lcdBadgeEl);
+    }
+  }
+
+  function ensureLcdBadge() {
+    if (lcdBadgeEl && lcdBadgeEl.isConnected) return lcdBadgeEl;
+    const lcd = findLcdContainer();
+    if (!lcd) return null;
+    if (getComputedStyle(lcd).position === "static") {
+      lcd.style.position = "relative";
+    }
+    let badge = lcd.querySelector(":scope > .ctc-lcd-badge");
+    if (!badge) {
+      badge = document.createElement("button");
+      badge.type = "button";
+      badge.className = "ctc-lcd-badge";
+      badge.innerHTML = `${SLIDERS_SVG}<span>Credits</span>`;
+      badge.addEventListener("mouseenter", () => {
+        showHoverCard(badge, currentNowPlayingCredits, currentNowPlayingTitle);
+      });
+      badge.addEventListener("mouseleave", hideHoverCard);
+      badge.addEventListener("click", (e) => {
+        e.stopPropagation();
+        hideHoverCard();
+        togglePopover(badge);
+      });
+      badge.addEventListener("contextmenu", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        cfg.enabled = !cfg.enabled;
+        saveConfig(cfg);
+        rerenderAll();
+        if (popover.classList.contains("is-open")) buildPopoverContent();
+      });
+      lcd.appendChild(badge);
+    }
+    lcdBadgeEl = badge;
+    updateLcdBadgeState();
+    return badge;
+  }
+
+  function extractItemInfo(item) {
+    if (!item) return null;
+    const playParams = item.attributes?.playParams || item.playParams;
+    const id = playParams?.catalogId || playParams?.id || item.id || item.catalogId;
+    if (!id) return null;
+    const type = item.type || (String(id).startsWith("i.") ? "library-songs" : "songs");
+    const name = item.attributes?.name || item.title || item.name || "";
+    const artist = item.attributes?.artistName || item.artistName || "";
+    const title = name && artist ? `${name} — ${artist}` : name;
+    return { id: String(id), type, title };
+  }
+
+  function getNowPlayingSongInfo() {
+    try {
+      const item = window.__PLUGINSYS__?.Stores?.appleMusicStore?.nowPlayingItem;
+      const info = extractItemInfo(item);
+      if (info) return info;
+    } catch {}
+    try {
+      const item =
+        window.MusicKit?.getInstance?.()?.nowPlayingItem ||
+        window.CiderApp?.store?.nowPlayingItem ||
+        window.CiderApp?.appState?.nowPlayingItem;
+      const info = extractItemInfo(item);
+      if (info) return info;
+    } catch {}
+    return null;
+  }
+
+  async function refreshNowPlaying() {
+    ensureLcdBadge();
+    const info = getNowPlayingSongInfo();
+    if (!info?.id) {
+      updateLcdBadgeState();
+      return;
+    }
+    if (info.id !== currentNowPlayingId) {
+      currentNowPlayingId = info.id;
+      currentNowPlayingTitle = info.title || "";
+      currentNowPlayingCredits = null;
+      updateLcdBadgeState();
+      const credits = await getCreditsForItem(info.id, info.type);
+      if (currentNowPlayingId !== info.id) return;
+      currentNowPlayingCredits = credits;
+    }
+    updateLcdBadgeState();
+  }
+
+  function rerenderAll() {
+    for (const [row, state] of rowState.entries()) {
+      if (!row.isConnected) {
+        rowState.delete(row);
+        continue;
+      }
+      renderRowBadge(state);
+    }
+    if (cfg.enabled && cfg.showInRows) {
+      scanRows();
+    }
+    refreshNowPlaying();
+  }
+
+  // Settings Popover
+  const popover = document.createElement("div");
+  popover.className = "ctc-popover";
+  document.body.appendChild(popover);
+
+  function buildPopoverContent() {
+    popover.innerHTML = "";
+    const title = document.createElement("div");
+    title.className = "ctc-popover-title";
+    title.innerHTML = `<span>${STR.title}</span><span class="ctc-popover-kbd">Alt+C</span>`;
+    popover.appendChild(title);
+
+    // Quick Presets row
+    const presetRow = document.createElement("div");
+    presetRow.className = "ctc-presets";
+    const activePreset = getActivePresetId(cfg);
+    for (const p of PRESETS) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = `ctc-preset-btn${activePreset === p.id ? " is-active" : ""}`;
+      btn.textContent = p.label;
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        Object.assign(cfg, p.roles);
+        cfg.enabled = true;
+        saveConfig(cfg);
+        rerenderAll();
+        buildPopoverContent();
+      });
+      presetRow.appendChild(btn);
+    }
+    popover.appendChild(presetRow);
+
+    const d0 = document.createElement("div");
+    d0.className = "ctc-divider";
+    popover.appendChild(d0);
+
+    const addToggle = (key, label, tagDef = null) => {
+      const row = document.createElement("label");
+      row.className = "ctc-check-row";
+      const input = document.createElement("input");
+      input.type = "checkbox";
+      input.checked = !!cfg[key];
+      input.addEventListener("change", () => {
+        cfg[key] = input.checked;
+        saveConfig(cfg);
+        rerenderAll();
+        buildPopoverContent();
+      });
+      row.appendChild(input);
+      if (tagDef) {
+        const tag = document.createElement("span");
+        tag.className = `ctc-tag ${tagDef.cls}`;
+        tag.textContent = tagDef.tag;
+        row.appendChild(tag);
+      }
+      const span = document.createElement("span");
+      span.textContent = label;
+      row.appendChild(span);
+      popover.appendChild(row);
+    };
+
+    addToggle("enabled", STR.showAll);
+    const d1 = document.createElement("div");
+    d1.className = "ctc-divider";
+    popover.appendChild(d1);
+
+    for (const def of ROLE_DEFS) {
+      addToggle(def.cfgKey, def.label, def);
+    }
+
+    const d2 = document.createElement("div");
+    d2.className = "ctc-divider";
+    popover.appendChild(d2);
+
+    addToggle("showInRows", STR.inRows);
+    addToggle("showInPlayer", STR.inPlayer);
+  }
+
+  function positionPopover(anchorEl) {
+    const popW = 246;
+    if (!anchorEl || anchorEl === document.body) {
+      popover.style.left = `${Math.max(10, Math.round((window.innerWidth - popW) / 2))}px`;
+      popover.style.bottom = "auto";
+      popover.style.top = "90px";
+      return;
+    }
+    const r = anchorEl.getBoundingClientRect();
+    const left = Math.max(10, Math.min(window.innerWidth - popW - 10, r.right - popW));
+    const openUp = r.bottom + 340 > window.innerHeight;
+    popover.style.left = `${left}px`;
+    if (openUp) {
+      popover.style.top = "auto";
+      popover.style.bottom = `${window.innerHeight - r.top + 8}px`;
+    } else {
+      popover.style.bottom = "auto";
+      popover.style.top = `${r.bottom + 8}px`;
+    }
+  }
+
+  function togglePopover(anchorEl) {
+    const isOpen = popover.classList.contains("is-open");
+    if (isOpen) {
+      popover.classList.remove("is-open");
+    } else {
+      buildPopoverContent();
+      positionPopover(anchorEl);
+      popover.classList.add("is-open");
+    }
+  }
+
+  document.addEventListener("click", (e) => {
+    if (!popover.classList.contains("is-open")) return;
+    if (popover.contains(e.target)) return;
+    if (lcdBadgeEl && lcdBadgeEl.contains(e.target)) return;
+    popover.classList.remove("is-open");
+  });
+
+  // Fallback entry in Cider's main menu if bottom badge is hidden
+  try {
+    window.__PLUGINSYS__?.Components?.MainMenu?.addMenuEntry?.({
+      label: STR.menuEntry,
+      onClick() {
+        const anchor = lcdBadgeEl && lcdBadgeEl.isConnected ? lcdBadgeEl : document.body;
+        togglePopover(anchor);
+      },
+    });
+  } catch {}
+
+  document.addEventListener("keydown", (e) => {
+    if (e.altKey && !e.ctrlKey && !e.metaKey && e.code === "KeyC") {
+      e.preventDefault();
+      cfg.enabled = !cfg.enabled;
+      saveConfig(cfg);
+      rerenderAll();
+      if (popover.classList.contains("is-open")) buildPopoverContent();
+    }
+  });
+
+  let resizeTimer = null;
+  window.addEventListener("resize", () => {
+    clearTimeout(resizeTimer);
+    resizeTimer = setTimeout(() => {
+      for (const state of rowState.values()) {
+        if (state.titleSection.isConnected) renderRowBadge(state);
+      }
+      updateLcdBadgeState();
+    }, 150);
+  });
+
+  let scanScheduled = false;
+  const domObserver = new MutationObserver(() => {
+    if (scanScheduled) return;
+    scanScheduled = true;
+    requestAnimationFrame(() => {
+      scanScheduled = false;
+      scanRows();
+      if (!lcdBadgeEl || !lcdBadgeEl.isConnected) {
+        refreshNowPlaying();
+      }
+    });
+  });
+  domObserver.observe(document.body, { childList: true, subtree: true });
+
+  setInterval(refreshNowPlaying, 1200);
+
+  scanRows();
+  refreshNowPlaying();
+  console.log(`[${PLUGIN_ID}] Loaded successfully.`);
+}
+
+const plugin = {
+  ce_prefix: "inline-credits",
+  identifier: PLUGIN_ID,
+  pluginKitVersion: "4.0.0",
+  name: "Inline Credits",
+  description:
+    "Displays Mixing, Mastering, Producer, Recording, Writer, and Arranger credits inline in track rows and in the bottom player bar.",
+  version: "1.0.0",
+  author: "miruemu",
+  repo: "https://github.com/miruemu/cider-inline-credits",
+  CustomElements: {},
+  setup() {
+    if (document.readyState === "loading") {
+      document.addEventListener("DOMContentLoaded", startPlugin, { once: true });
+    } else {
+      startPlugin();
+    }
+  },
+};
+
+export default plugin;
