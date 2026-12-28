@@ -535,40 +535,45 @@ function injectStyles() {
       border-color: rgba(128, 128, 145, 0.45);
     }
 
-    /* Compact "Credits" pill inside bottom player track card (aligned with top row icons) */
+    /* Compact "Credits" pill placed right outside the bottom player track card (zero text overlap) */
     .ctc-lcd-badge {
-      position: absolute;
-      right: 96px;
-      top: 5px;
+      position: fixed;
       display: inline-flex;
       align-items: center;
-      gap: 4px;
-      height: 19px;
-      padding: 0 7px;
-      border-radius: 5px;
+      gap: 5px;
+      height: 26px;
+      padding: 0 9px;
+      border-radius: 7px;
       border: 1px solid rgba(255, 255, 255, 0.14);
-      background: rgba(24, 24, 28, 0.88);
-      backdrop-filter: blur(8px);
-      color: rgba(255, 255, 255, 0.84);
-      font-size: 10px;
+      background: rgba(255, 255, 255, 0.06);
+      backdrop-filter: blur(10px);
+      color: rgba(255, 255, 255, 0.82);
+      font-size: 11px;
       font-weight: 500;
       line-height: 1;
       letter-spacing: 0.01em;
       cursor: pointer;
       user-select: none;
-      z-index: 6;
+      z-index: 9000;
+      transform: translateY(-50%);
       transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease, opacity 0.15s ease;
     }
     .ctc-lcd-badge:hover {
-      background: rgba(44, 44, 52, 0.94);
+      background: rgba(255, 255, 255, 0.14);
       border-color: rgba(255, 255, 255, 0.28);
       color: #ffffff;
     }
     .ctc-lcd-badge.is-off {
-      opacity: 0.45;
+      opacity: 0.42;
     }
     .ctc-lcd-badge.is-empty {
       opacity: 0.5;
+    }
+    .ctc-lcd-badge.is-icon-only {
+      padding: 0 6px;
+    }
+    .ctc-lcd-badge.is-icon-only .ctc-lcd-label {
+      display: none;
     }
 
     /* Rich hover card for both track rows and bottom player badge */
@@ -988,72 +993,94 @@ function startPlugin() {
   }
 
   function positionLcdBadge(lcd, badge) {
-    const lcdRect = lcd.getBoundingClientRect();
-    if (!lcdRect.width) return;
-    let minRightLeft = lcdRect.right - 46;
-    const rightHalfStart = lcdRect.left + lcdRect.width * 0.52;
-    const nodes = lcd.querySelectorAll(
-      "button, svg, [class*='badge'], [class*='quality'], [class*='codec'], [class*='trait'], [class*='action'], [class*='icon']"
-    );
-    for (const el of nodes) {
-      if (badge.contains(el) || el === badge) continue;
-      const r = el.getBoundingClientRect();
-      if (r.width === 0 || r.height === 0) continue;
-      if (r.left >= rightHalfStart && r.right <= lcdRect.right + 2 && r.width < 110) {
-        if (r.left < minRightLeft) minRightLeft = r.left;
+    if (!lcd || !lcd.isConnected) {
+      badge.classList.add("ctc-hidden");
+      return;
+    }
+    const r = lcd.getBoundingClientRect();
+    if (!r.width || !r.height || r.bottom > window.innerHeight + 10 || r.top < window.innerHeight - 130) {
+      badge.classList.add("ctc-hidden");
+      return;
+    }
+    // Check free space to the right of the bordered track card (before volume/cast controls)
+    let nearestRightObstacle = window.innerWidth - 16;
+    const controls = document.querySelectorAll("button, input[type='range'], [role='slider'], [class*='volume']");
+    for (const el of controls) {
+      if (badge.contains(el) || el === badge || lcd.contains(el)) continue;
+      const cr = el.getBoundingClientRect();
+      if (!cr.width || !cr.height) continue;
+      if (cr.top > r.bottom || cr.bottom < r.top) continue;
+      if (cr.left >= r.right - 2 && cr.left < nearestRightObstacle) {
+        nearestRightObstacle = cr.left;
       }
     }
-    const rightPx = Math.max(52, Math.min(185, Math.round(lcdRect.right - minRightLeft + 10)));
-    badge.style.right = `${rightPx}px`;
+    const freeSpace = nearestRightObstacle - r.right;
+    if (freeSpace < 34) {
+      badge.classList.add("ctc-hidden");
+      return;
+    }
+    badge.classList.toggle("is-icon-only", freeSpace < 84);
+    badge.style.left = `${Math.round(r.right + 10)}px`;
+    badge.style.top = `${Math.round(r.top + r.height / 2)}px`;
   }
+
+  let lcdTargetEl = null;
 
   function updateLcdBadgeState() {
     if (!lcdBadgeEl) return;
-    lcdBadgeEl.classList.toggle("ctc-hidden", !cfg.showInPlayer);
+    if (!cfg.showInPlayer) {
+      lcdBadgeEl.classList.add("ctc-hidden");
+      return;
+    }
+    if (!lcdTargetEl || !lcdTargetEl.isConnected) {
+      lcdTargetEl = findLcdContainer();
+    }
+    if (!lcdTargetEl) {
+      lcdBadgeEl.classList.add("ctc-hidden");
+      return;
+    }
+    lcdBadgeEl.classList.remove("ctc-hidden");
     lcdBadgeEl.classList.toggle("is-off", !cfg.enabled);
     const hasAny = buildRoleChips(currentNowPlayingCredits, cfg).length > 0;
     lcdBadgeEl.classList.toggle("is-empty", currentNowPlayingCredits !== null && !hasAny);
-    if (lcdBadgeEl.parentElement) {
-      positionLcdBadge(lcdBadgeEl.parentElement, lcdBadgeEl);
-    }
+    positionLcdBadge(lcdTargetEl, lcdBadgeEl);
   }
 
   function ensureLcdBadge() {
-    if (lcdBadgeEl && lcdBadgeEl.isConnected) return lcdBadgeEl;
-    const lcd = findLcdContainer();
-    if (!lcd) return null;
-    if (getComputedStyle(lcd).position === "static") {
-      lcd.style.position = "relative";
+    if (!lcdTargetEl || !lcdTargetEl.isConnected) {
+      lcdTargetEl = findLcdContainer();
     }
-    let badge = lcd.querySelector(":scope > .ctc-lcd-badge");
-    if (!badge) {
-      badge = document.createElement("button");
-      badge.type = "button";
-      badge.className = "ctc-lcd-badge";
-      badge.innerHTML = `${SLIDERS_SVG}<span>Credits</span>`;
-      badge.addEventListener("mousedown", (e) => e.stopPropagation());
-      badge.addEventListener("mouseenter", () => {
-        showHoverCard(badge, currentNowPlayingCredits, currentNowPlayingTitle);
-      });
-      badge.addEventListener("mouseleave", hideHoverCard);
-      badge.addEventListener("click", (e) => {
-        e.stopPropagation();
-        hideHoverCard();
-        togglePopover(badge);
-      });
-      badge.addEventListener("contextmenu", (e) => {
-        e.preventDefault();
-        e.stopPropagation();
-        cfg.enabled = !cfg.enabled;
-        saveConfig(cfg);
-        rerenderAll();
-        if (popover.classList.contains("is-open")) buildPopoverContent();
-      });
-      lcd.appendChild(badge);
+    if (!lcdBadgeEl || !lcdBadgeEl.isConnected) {
+      let badge = document.querySelector("body > .ctc-lcd-badge");
+      if (!badge) {
+        badge = document.createElement("button");
+        badge.type = "button";
+        badge.className = "ctc-lcd-badge ctc-hidden";
+        badge.innerHTML = `${SLIDERS_SVG}<span class="ctc-lcd-label">Credits</span>`;
+        badge.addEventListener("mousedown", (e) => e.stopPropagation());
+        badge.addEventListener("mouseenter", () => {
+          showHoverCard(badge, currentNowPlayingCredits, currentNowPlayingTitle);
+        });
+        badge.addEventListener("mouseleave", hideHoverCard);
+        badge.addEventListener("click", (e) => {
+          e.stopPropagation();
+          hideHoverCard();
+          togglePopover(badge);
+        });
+        badge.addEventListener("contextmenu", (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          cfg.enabled = !cfg.enabled;
+          saveConfig(cfg);
+          rerenderAll();
+          if (popover.classList.contains("is-open")) buildPopoverContent();
+        });
+        document.body.appendChild(badge);
+      }
+      lcdBadgeEl = badge;
     }
-    lcdBadgeEl = badge;
     updateLcdBadgeState();
-    return badge;
+    return lcdBadgeEl;
   }
 
   function extractItemInfo(item) {
@@ -1279,6 +1306,8 @@ function startPlugin() {
       scanRows();
       if (!lcdBadgeEl || !lcdBadgeEl.isConnected) {
         refreshNowPlaying();
+      } else {
+        updateLcdBadgeState();
       }
     });
   });
