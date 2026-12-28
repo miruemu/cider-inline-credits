@@ -36,7 +36,6 @@ Displays **Mixing Engineer**, **Mastering Engineer**, **Producer**, **Recording 
 ## Notes
 
 - Credits are fetched directly from Apple Music's catalog metadata (`include=credits`). If a release has no credits listed in Apple Music for the selected roles, no badge is shown for that track.
-- UI labels automatically adapt to English (default) or Russian based on system locale.
 
 ## License
 
