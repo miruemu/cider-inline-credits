@@ -5,51 +5,30 @@
 const PLUGIN_ID = "dev.miruemu.inline-credits";
 const STORAGE_CFG_KEY = "cider-inline-credits:cfg:v2";
 const STORAGE_CACHE_KEY = "cider-inline-credits:cache:v2";
-const CACHE_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
+const CACHE_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days for populated credits
+const EMPTY_CACHE_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours for empty credits (new releases)
 const CACHE_MAX_ENTRIES = 1500;
 const BATCH_SIZE = 15;
 const BATCH_DEBOUNCE_MS = 140;
 
-const IS_RU = (navigator.language || "").toLowerCase().startsWith("ru");
-const STR = IS_RU
-  ? {
-      title: "Inline Credits",
-      presets: "Пресеты",
-      presetEngineer: "Звукорежиссёр",
-      presetSongwriting: "Сонграйтинг",
-      presetMixOnly: "Только Mix",
-      showAll: "Показывать кредиты",
-      mixing: "Mixing Engineer",
-      mastering: "Mastering Engineer",
-      producer: "Producer",
-      recording: "Recording Engineer",
-      writer: "Composer / Writer",
-      arranger: "Arranger",
-      inRows: "В списке треков",
-      inPlayer: "Значок в нижней панели",
-      loading: "Загрузка credits…",
-      noData: "Нет данных о выбранных ролях",
-      menuEntry: "Inline Credits — Настройки",
-    }
-  : {
-      title: "Inline Credits",
-      presets: "Presets",
-      presetEngineer: "Sound Engineer",
-      presetSongwriting: "Songwriting",
-      presetMixOnly: "Mix Only",
-      showAll: "Show credits",
-      mixing: "Mixing Engineer",
-      mastering: "Mastering Engineer",
-      producer: "Producer",
-      recording: "Recording Engineer",
-      writer: "Composer / Writer",
-      arranger: "Arranger",
-      inRows: "Show in track rows",
-      inPlayer: "Show badge in player bar",
-      loading: "Loading credits…",
-      noData: "No credits available for selected roles",
-      menuEntry: "Inline Credits — Settings",
-    };
+const STR = {
+  title: "Inline Credits",
+  presetEngineer: "Sound Engineer",
+  presetSongwriting: "Songwriting",
+  presetMixOnly: "Mix Only",
+  showAll: "Show credits",
+  mixing: "Mixing Engineer",
+  mastering: "Mastering Engineer",
+  producer: "Producer",
+  recording: "Recording Engineer",
+  writer: "Composer / Writer",
+  arranger: "Arranger",
+  inRows: "Show in track rows",
+  inPlayer: "Show badge in player bar",
+  loading: "Loading credits…",
+  noData: "No credits available for selected roles",
+  menuEntry: "Inline Credits — Settings",
+};
 
 const ROLE_DEFS = [
   { cfgKey: "showMixing", field: "mixing", tag: "Mix", cls: "ctc-tag--mix", label: STR.mixing },
@@ -142,6 +121,7 @@ function getActivePresetId(cfg) {
 const memoryCache = new Map();
 const libraryToCatalogMap = new Map();
 const inFlight = new Map();
+let detectedStorefront = null;
 let cacheDirty = false;
 let cacheSaveTimer = null;
 
@@ -157,6 +137,11 @@ function emptyCredits() {
   };
 }
 
+function hasAnyCredit(entry) {
+  if (!entry) return false;
+  return ROLE_DEFS.some((d) => Array.isArray(entry[d.field]) && entry[d.field].length > 0);
+}
+
 function loadCache() {
   try {
     const raw = localStorage.getItem(STORAGE_CACHE_KEY);
@@ -164,7 +149,9 @@ function loadCache() {
     const obj = JSON.parse(raw);
     const now = Date.now();
     for (const [id, entry] of Object.entries(obj)) {
-      if (entry && typeof entry.ts === "number" && now - entry.ts < CACHE_TTL_MS) {
+      if (!entry || typeof entry.ts !== "number") continue;
+      const ttl = hasAnyCredit(entry) ? CACHE_TTL_MS : EMPTY_CACHE_TTL_MS;
+      if (now - entry.ts < ttl) {
         memoryCache.set(id, entry);
       }
     }
@@ -219,7 +206,7 @@ function parseCreditsFromSong(song) {
         if (!role) continue;
 
         // Mixing
-        if (/\bmix(ing)?(\s+engineer)?\b|\bmixer\b/i.test(role)) {
+        if (/\bmix(ed|ing)?(\s+engineer)?\b|\bmixer\b/i.test(role)) {
           if (!/\bassistant\b|\bimmersive\b|\batmos\b|\bspatial\b|\bmaster/i.test(role)) {
             pushUnique(mixingPrimary, name);
           } else if (!/\bmaster/i.test(role)) {
@@ -228,7 +215,7 @@ function parseCreditsFromSong(song) {
         }
 
         // Mastering
-        if (/\bmaster(ing)?(\s+engineer)?\b/i.test(role)) {
+        if (/\bmaster(ed|ing)?(\s+engineer)?\b/i.test(role)) {
           if (!/\bassistant\b/i.test(role)) {
             pushUnique(masteringPrimary, name);
           } else {
@@ -256,7 +243,7 @@ function parseCreditsFromSong(song) {
           } else {
             pushUnique(recordingFallback, name);
           }
-        } else if (/^engineer$/i.test(role)) {
+        } else if (/^(audio\s+|sound\s+|studio\s+)?engineer$/i.test(role)) {
           pushUnique(recordingFallback, name);
         }
 
@@ -284,20 +271,40 @@ function parseCreditsFromSong(song) {
   };
 }
 
+function extractStorefrontFromHref(href) {
+  if (typeof href !== "string") return null;
+  const m = href.match(/\/v1\/catalog\/([a-z]{2})\//i) || href.match(/music\.apple\.com\/([a-z]{2})\//i);
+  return m ? m[1].toLowerCase() : null;
+}
+
 function getStorefront() {
+  if (detectedStorefront) return detectedStorefront;
   try {
     const store = window.__PLUGINSYS__?.Stores?.appleMusicStore;
-    if (store?.storefrontId) return store.storefrontId;
-    if (store?.storefront) return store.storefront;
+    const sf =
+      store?.storefrontId ||
+      store?.storefront ||
+      extractStorefrontFromHref(store?.nowPlayingItem?.href) ||
+      extractStorefrontFromHref(store?.nowPlayingItem?.attributes?.url);
+    if (sf) {
+      detectedStorefront = sf;
+      return sf;
+    }
   } catch {}
   try {
     const mk = window.MusicKit?.getInstance?.();
-    if (mk?.storefrontId) return mk.storefrontId;
+    if (mk?.storefrontId) {
+      detectedStorefront = mk.storefrontId;
+      return mk.storefrontId;
+    }
   } catch {}
   try {
     const ref = window.CiderApp?.config?.getRef?.();
-    if (ref?.storefront) return ref.storefront;
-    if (ref?.general?.storefront) return ref.general.storefront;
+    const sf = ref?.storefront || ref?.general?.storefront || window.CiderApp?.musicKitStore?.profile?.storefront;
+    if (sf) {
+      detectedStorefront = sf;
+      return sf;
+    }
   } catch {}
   return "us";
 }
@@ -368,6 +375,8 @@ async function fetchChunk(storefront, chunk) {
     if (Array.isArray(songs)) {
       for (const song of songs) {
         if (!song?.id) continue;
+        const sfFromSong = extractStorefrontFromHref(song.href);
+        if (sfFromSong && !detectedStorefront) detectedStorefront = sfFromSong;
         found.add(String(song.id));
         resolveId(String(song.id), parseCreditsFromSong(song));
       }
@@ -401,10 +410,10 @@ async function resolveLibrarySongToCatalogId(libId) {
       l: "en-GB",
     });
     const song = res?.data?.data?.[0] || res?.data?.[0];
-    const catId =
-      song?.relationships?.catalog?.data?.[0]?.id ||
-      song?.attributes?.playParams?.catalogId ||
-      null;
+    const catSong = song?.relationships?.catalog?.data?.[0];
+    const sfFromCat = extractStorefrontFromHref(catSong?.href);
+    if (sfFromCat && !detectedStorefront) detectedStorefront = sfFromCat;
+    const catId = catSong?.id || song?.attributes?.playParams?.catalogId || null;
     libraryToCatalogMap.set(libId, catId);
     return catId;
   } catch {
@@ -449,14 +458,15 @@ function injectStyles() {
       white-space: nowrap;
       font-size: 11.5px;
       line-height: 1.25;
-      color: rgba(255, 255, 255, 0.58);
+      color: inherit;
+      opacity: 0.68;
       pointer-events: auto;
       z-index: 2;
-      transition: color 0.15s ease, opacity 0.15s ease;
+      transition: opacity 0.15s ease;
     }
     .ri-list-item:hover .ctc-row-credits,
     .ctc-row-credits:hover {
-      color: rgba(255, 255, 255, 0.88);
+      opacity: 0.96;
     }
     .ctc-chip {
       display: inline-flex;
@@ -473,33 +483,33 @@ function injectStyles() {
       letter-spacing: 0.04em;
       padding: 1px 4px;
       border-radius: 4px;
-      background: rgba(255, 255, 255, 0.08);
-      color: rgba(255, 255, 255, 0.68);
+      background: rgba(128, 128, 140, 0.22);
+      color: inherit;
       flex-shrink: 0;
     }
     .ctc-tag--mix {
-      background: rgba(120, 190, 255, 0.16);
-      color: rgba(164, 214, 255, 0.94);
+      background: rgba(70, 155, 255, 0.2);
+      color: #8cc8ff;
     }
     .ctc-tag--master {
-      background: rgba(190, 145, 255, 0.16);
-      color: rgba(214, 184, 255, 0.94);
+      background: rgba(160, 110, 255, 0.2);
+      color: #cba6ff;
     }
     .ctc-tag--prod {
-      background: rgba(130, 225, 175, 0.15);
-      color: rgba(168, 238, 200, 0.92);
+      background: rgba(70, 205, 140, 0.2);
+      color: #8ee5b8;
     }
     .ctc-tag--rec {
-      background: rgba(255, 196, 112, 0.16);
-      color: rgba(255, 214, 152, 0.94);
+      background: rgba(245, 175, 75, 0.2);
+      color: #ffd08a;
     }
     .ctc-tag--writer {
-      background: rgba(255, 140, 172, 0.16);
-      color: rgba(255, 178, 200, 0.94);
+      background: rgba(245, 115, 155, 0.2);
+      color: #ffa6c2;
     }
     .ctc-tag--arr {
-      background: rgba(112, 224, 230, 0.16);
-      color: rgba(160, 238, 242, 0.94);
+      background: rgba(75, 205, 215, 0.2);
+      color: #8ee8ee;
     }
     .ctc-name {
       overflow: hidden;
@@ -512,18 +522,17 @@ function injectStyles() {
       gap: 4px;
       padding: 2px 7px;
       border-radius: 5px;
-      border: 1px solid rgba(255, 255, 255, 0.12);
-      background: rgba(255, 255, 255, 0.06);
-      color: rgba(255, 255, 255, 0.72);
+      border: 1px solid rgba(128, 128, 145, 0.28);
+      background: rgba(128, 128, 145, 0.14);
+      color: inherit;
       font-size: 10.5px;
       font-weight: 500;
       cursor: default;
-      transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+      transition: background 0.15s ease, border-color 0.15s ease;
     }
     .ctc-compact-pill:hover {
-      background: rgba(255, 255, 255, 0.12);
-      border-color: rgba(255, 255, 255, 0.24);
-      color: #fff;
+      background: rgba(128, 128, 145, 0.26);
+      border-color: rgba(128, 128, 145, 0.45);
     }
 
     /* Compact "Credits" pill inside bottom player track card (aligned with top row icons) */
@@ -540,7 +549,7 @@ function injectStyles() {
       border: 1px solid rgba(255, 255, 255, 0.14);
       background: rgba(24, 24, 28, 0.88);
       backdrop-filter: blur(8px);
-      color: rgba(255, 255, 255, 0.82);
+      color: rgba(255, 255, 255, 0.84);
       font-size: 10px;
       font-weight: 500;
       line-height: 1;
@@ -617,7 +626,7 @@ function injectStyles() {
     .ctc-popover {
       position: fixed;
       z-index: 10003;
-      min-width: 240px;
+      min-width: 246px;
       padding: 11px 13px;
       border-radius: 11px;
       border: 1px solid rgba(255, 255, 255, 0.15);
@@ -769,9 +778,8 @@ function startPlugin() {
     hoverCard.classList.remove("is-visible");
   }
 
-  // Track row management
-  const observedRows = new WeakSet();
-  const rowState = new Map();
+  // Track row management (virtual-scroller safe: tracks bound itemId per DOM node)
+  const rowState = new Map(); // rowEl -> { itemId, itemType, titleSection, badge, credits, observed }
 
   const intersectionObserver = new IntersectionObserver(
     (entries) => {
@@ -818,8 +826,8 @@ function startPlugin() {
     } else {
       badge.style.maxWidth =
         availForCredits > 0 ? `${Math.min(availForCredits, Math.floor(sectionWidth * 0.62))}px` : "54%";
-      // Cap inline tags to avoid cramped overflow when 4-6 roles are enabled; full list stays on hover
-      const maxInline = availForCredits > 0 && availForCredits < 260 ? 1 : availForCredits > 0 && availForCredits < 420 ? 2 : 3;
+      const maxInline =
+        availForCredits > 0 && availForCredits < 260 ? 1 : availForCredits > 0 && availForCredits < 420 ? 2 : 3;
       const visibleChips = chips.slice(0, maxInline);
       for (const c of visibleChips) {
         const wrap = document.createElement("span");
@@ -859,6 +867,7 @@ function startPlugin() {
     if (!badge) {
       badge = document.createElement("div");
       badge.className = "ctc-row-credits ctc-hidden";
+      badge.addEventListener("mousedown", (e) => e.stopPropagation());
       badge.addEventListener("click", (e) => e.stopPropagation());
       badge.addEventListener("mouseenter", () => {
         const st = rowState.get(row);
@@ -879,12 +888,24 @@ function startPlugin() {
     const parts = ensureRowBadge(row);
     if (!parts) return;
 
-    const state = { itemId, itemType, titleSection: parts.titleSection, badge: parts.badge, credits: null };
+    const state = rowState.get(row) || {
+      itemId,
+      itemType,
+      titleSection: parts.titleSection,
+      badge: parts.badge,
+      credits: null,
+    };
+    state.itemId = itemId;
+    state.itemType = itemType;
+    state.titleSection = parts.titleSection;
+    state.badge = parts.badge;
+    state.credits = null;
     rowState.set(row, state);
 
     const credits = await getCreditsForItem(itemId, itemType);
-    if (!row.isConnected) {
-      rowState.delete(row);
+    // Guard against disconnected or recycled DOM nodes (virtual list scrolling)
+    if (!row.isConnected || row.getAttribute("data-item-id") !== itemId) {
+      if (!row.isConnected) rowState.delete(row);
       return;
     }
     state.credits = credits;
@@ -897,8 +918,30 @@ function startPlugin() {
       '.ri-list-item[data-item-id][data-item-type="songs"], .ri-list-item[data-item-id][data-item-type="library-songs"]'
     );
     for (const row of rows) {
-      if (observedRows.has(row)) continue;
-      observedRows.add(row);
+      const itemId = row.getAttribute("data-item-id");
+      const itemType = row.getAttribute("data-item-type") || "songs";
+      const existing = rowState.get(row);
+      if (existing && existing.itemId === itemId) continue;
+
+      // Clear stale badge immediately if Vue recycled this row DOM node for a new song
+      if (existing) {
+        existing.badge.classList.add("ctc-hidden");
+        existing.badge.innerHTML = "";
+        existing.titleSection.style.paddingRight = "";
+        existing.itemId = itemId;
+        existing.itemType = itemType;
+        existing.credits = null;
+      } else {
+        const parts = ensureRowBadge(row);
+        if (!parts) continue;
+        rowState.set(row, {
+          itemId,
+          itemType,
+          titleSection: parts.titleSection,
+          badge: parts.badge,
+          credits: null,
+        });
+      }
       intersectionObserver.observe(row);
     }
     for (const row of rowState.keys()) {
@@ -988,6 +1031,7 @@ function startPlugin() {
       badge.type = "button";
       badge.className = "ctc-lcd-badge";
       badge.innerHTML = `${SLIDERS_SVG}<span>Credits</span>`;
+      badge.addEventListener("mousedown", (e) => e.stopPropagation());
       badge.addEventListener("mouseenter", () => {
         showHoverCard(badge, currentNowPlayingCredits, currentNowPlayingTitle);
       });
@@ -1014,6 +1058,8 @@ function startPlugin() {
 
   function extractItemInfo(item) {
     if (!item) return null;
+    const sf = extractStorefrontFromHref(item.href) || extractStorefrontFromHref(item.attributes?.url);
+    if (sf && !detectedStorefront) detectedStorefront = sf;
     const playParams = item.attributes?.playParams || item.playParams;
     const id = playParams?.catalogId || playParams?.id || item.id || item.catalogId;
     if (!id) return null;
@@ -1236,7 +1282,12 @@ function startPlugin() {
       }
     });
   });
-  domObserver.observe(document.body, { childList: true, subtree: true });
+  domObserver.observe(document.body, {
+    childList: true,
+    subtree: true,
+    attributes: true,
+    attributeFilter: ["data-item-id"],
+  });
 
   setInterval(refreshNowPlaying, 1200);
 
